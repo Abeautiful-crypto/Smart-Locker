@@ -566,9 +566,16 @@ routes["u-pay"] = async function () {
   try { coupons = (await api("/api/user/coupons")).usable || []; } catch (e) { coupons = []; }
   const sel = coupons.find((c) => c.id === state.couponId);
   state._after = () => {
+    document.querySelectorAll(".pay-channel").forEach((el) => {
+      el.onclick = () => {
+        state.payChannel = el.dataset.ch;
+        document.querySelectorAll(".pay-channel").forEach((x) => x.classList.toggle("on", x.dataset.ch === state.payChannel));
+      };
+    });
     $("#doPay").onclick = async () => {
+      if (!state.payChannel) { toast("请先选择支付方式（微信 / 支付宝）"); return; }
       try {
-        const r = await api("/api/orders", "POST", { outletId: state.outlet.id, size: state.spec, payMode: state.payMode, couponInstanceId: state.couponId });
+        const r = await api("/api/orders", "POST", { outletId: state.outlet.id, size: state.spec, payMode: state.payMode, couponInstanceId: state.couponId, payChannel: state.payChannel });
         state.lastOrder = r;
         state.openStep = 0;
         go("u-open");
@@ -585,7 +592,11 @@ routes["u-pay"] = async function () {
     '<div class="pay-row"><span class="muted">免费时长</span><b>' + (q.freeMinutes || 0) + " 分钟</b></div>" +
     '<button class="pay-row" data-action="couponSelect" style="width:100%;text-align:left"><span class="muted">优惠卡券</span><b class="link">' + (sel ? esc(sel.name) + "（结束订单时结算）" : "选择优惠券 ›") + "</b></button>" +
     '<div class="pay-row" style="border:0"><span class="muted">' + esc(q.payName || "应付") + '</span><b class="price">¥' + yuan2(q.payNow) + "</b></div></div>" +
-    '<button class="btn btn-primary mt20" id="doPay">模拟支付 ¥' + yuan2(q.payNow) + "</button>" +
+    '<div class="section-h mt16"><b>选择支付方式</b></div>' +
+    '<div class="pay-channels mt10">' +
+    '<button class="pay-channel ' + (state.payChannel === "wechat" ? "on" : "") + '" data-ch="wechat"><span class="pc-ico wx">微</span><span><b>微信支付</b><span class="faint tiny" style="display:block">推荐 · 微信安全支付</span></span><span class="pc-check">✓</span></button>' +
+    '<button class="pay-channel ' + (state.payChannel === "alipay" ? "on" : "") + '" data-ch="alipay"><span class="pc-ico ali">支</span><span><b>支付宝</b><span class="faint tiny" style="display:block">支付宝快捷支付</span></span><span class="pc-check">✓</span></button></div>' +
+    '<button class="btn btn-primary mt20" id="doPay">确认支付 ¥' + yuan2(q.payNow) + "</button>" +
     '<div class="faint tiny mt10" style="text-align:center">支付渠道为模拟实现，不产生真实扣款</div></div>';
 };
 
@@ -1040,7 +1051,7 @@ async function doKPickup() {
 const adminMenus = [
   ["m-dash", "dashboard", "数据看板"], ["m-outlets", "outlets", "网点管理"], ["m-monitor", "monitor", "柜格监控"], ["m-rules", "rules", "收费规则"],
   ["m-coupons", "coupons", "优惠券"], ["m-orders", "orders", "订单管理"], ["m-revenue", "revenue", "营收明细"], ["m-alerts", "alerts", "异常告警"],
-  ["m-staff", "staff", "员工管理"], ["m-cs", "cs", "客服工作台"],
+  ["m-staff", "staff", "员工管理"], ["m-rag", "rag", "知识库(RAG)"], ["m-cs", "cs", "客服工作台"],
 ];
 const MENU_KEY = Object.fromEntries(adminMenus.map(([view, key]) => [view, key]));
 // 后端返回菜单 id（dashboard/outlets/...），统一转换为前端视图 id（m-dash/...）
@@ -1517,6 +1528,64 @@ function openCsChat(uid, name, avatar) {
   csPollMessages(true);
   refreshCsList();
 }
+
+/* 后台：RAG 向量知识库管理（增删改查） */
+routes["m-rag"] = async function () {
+  const g = adminGuard("m-rag");
+  if (g !== null) return g;
+  const data = await admApi("/api/admin/rag").catch(() => ({ docs: [] }));
+  const docs = data.docs || [];
+  const me = JSON.parse(localStorage.getItem("locker_admin") || "null") || {};
+  const canEdit = me.role === "super";
+  state._after = () => {
+    document.querySelectorAll(".rag-edit").forEach((b) => {
+      b.onclick = () => {
+        const d = docs.find((x) => x.id === Number(b.dataset.id)) || {};
+        modal('<div class="bold14 mb10">编辑知识条目</div>' +
+          '<label class="lbl">标准问法</label><input class="input" id="ragQ" value="' + esc(d.question || "") + '" placeholder="如：怎么收费">' +
+          '<label class="lbl mt8">关键词（逗号分隔）</label><input class="input" id="ragK" value="' + esc(d.keywords || "") + '" placeholder="收费,价格">' +
+          '<label class="lbl mt8">回答内容</label><textarea class="input" id="ragA" rows="4">' + esc(d.answer || "") + '</textarea>' +
+          '<button class="btn btn-primary mt12" id="ragSave" style="width:100%">保存</button>');
+        $("#ragSave").onclick = async () => {
+          try {
+            await admApi("/api/admin/rag/" + d.id, "PUT", { question: $("#ragQ").value.trim(), answer: $("#ragA").value.trim(), keywords: $("#ragK").value.trim(), enabled: true });
+            closeModal(); toast("已保存，向量已更新"); render();
+          } catch (err) { toast(err.message); }
+        };
+      };
+    });
+    document.querySelectorAll(".rag-del").forEach((b) => {
+      b.onclick = () => confirmBox("确定删除该知识条目？", async () => {
+        try { await admApi("/api/admin/rag/" + b.dataset.id, "DELETE"); toast("已删除"); render(); }
+        catch (err) { toast(err.message); }
+      });
+    });
+    const add = $("#ragAdd");
+    if (add) add.onclick = () => {
+      modal('<div class="bold14 mb10">新增知识条目</div>' +
+        '<label class="lbl">标准问法</label><input class="input" id="ragQ" placeholder="如：寄存怎么收费">' +
+        '<label class="lbl mt8">关键词（逗号分隔）</label><input class="input" id="ragK" placeholder="收费,价格,多少钱">' +
+        '<label class="lbl mt8">回答内容</label><textarea class="input" id="ragA" rows="4" placeholder="输入标准答案"></textarea>' +
+        '<button class="btn btn-primary mt12" id="ragSave" style="width:100%">创建并生成向量</button>');
+      $("#ragSave").onclick = async () => {
+        try {
+          await admApi("/api/admin/rag", "POST", { question: $("#ragQ").value.trim(), answer: $("#ragA").value.trim(), keywords: $("#ragK").value.trim() });
+          closeModal(); toast("已创建，向量已生成"); render();
+        } catch (err) { toast(err.message); }
+      };
+    };
+  };
+  return adminShell("m-rag",
+    '<div class="row" style="justify-content:space-between"><div><div class="h2">RAG 向量知识库</div><div class="faint tiny mt5">智能客服基于 256 维本地向量相似度检索；保存/修改时自动生成向量</div></div>' +
+    (canEdit ? '<button class="btn btn-primary" id="ragAdd">新增知识</button>' : '') + '</div>' +
+    '<div class="card mt16"><div class="bold14 mb10">知识条目（' + docs.length + '）</div>' +
+    (docs.length ? docs.map((d) => '<div class="cs-row" style="padding:10px 0;border-bottom:1px solid var(--bg-2)">' +
+      '<div class="row" style="justify-content:space-between"><b>' + esc(d.question) + '</b><span class="tiny faint">' + esc(d.updatedAt) + '</span></div>' +
+      '<div class="faint tiny mt5" style="white-space:pre-wrap">' + esc(d.answer) + '</div>' +
+      '<div class="faint tiny mt5">关键词：' + esc(d.keywords || "-") + '</div>' +
+      (canEdit ? '<div class="row gap8 mt8"><button class="btn sm rag-edit" data-id="' + d.id + '">编辑</button><button class="btn sm rag-del" data-id="' + d.id + '">删除</button></div>' : '') +
+      '</div>').join("") : '<div class="faint tiny">暂无知识条目，点击右上角新增</div>') + '</div>');
+};
 
 routes["m-cs"] = async function () {
   const g = adminGuard("m-cs");

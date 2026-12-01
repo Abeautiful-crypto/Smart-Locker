@@ -188,6 +188,16 @@
 /* 客服输入框不是 .row，需单独覆盖原型的 .btn{width:100%}，否则发送键撑满整行 */
 .wx-input-row .btn { width: auto; flex: 0 0 auto; padding: 8px 20px; align-self: center; }
 .wx-input-row .input { min-width: 0; }
+/* 支付方式选择 */
+.pay-channels { display: flex; flex-direction: column; gap: 10px; }
+.pay-channel { display: flex; align-items: center; gap: 12px; padding: 12px 14px; text-align: left; background: var(--surface); border: 2.5px solid var(--ink); border-radius: 10px; cursor: pointer; }
+.pay-channel.on { background: #FFF3C4; box-shadow: 3px 3px 0 var(--ink); }
+.pay-channel .pc-ico { width: 34px; height: 34px; border-radius: 8px; border: 2px solid var(--ink); display: grid; place-items: center; font-weight: 900; flex: none; }
+.pay-channel .pc-ico.wx { background: #2DC100; color: #fff; }
+.pay-channel .pc-ico.ali { background: #1677FF; color: #fff; }
+.pay-channel .pc-check { margin-left: auto; opacity: 0; font-weight: 900; }
+.pay-channel.on .pc-check { opacity: 1; }
+
 /* 微信风格：自己在右（黄），对方在左（白），系统居中（灰） */
 .chat-bubble { max-width: 72%; padding: 8px 12px; border-radius: 10px; border: 2px solid var(--ink); background: var(--surface); align-self: flex-start; }
 .chat-bubble.me { background: #FFE9A8; align-self: flex-end; }

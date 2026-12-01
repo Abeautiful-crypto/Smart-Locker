@@ -524,8 +524,8 @@ func TestAdminRolesAndScope(t *testing.T) {
 	// 角色菜单
 	_, out := call(t, ts, "POST", "/api/admin/login", "", map[string]any{"identity": "svc", "password": "000000"})
 	menus, _ := out["menus"].([]any)
-	if len(menus) != 1 {
-		t.Fatalf("客服应仅1个菜单: %v", menus)
+	if len(menus) != 2 {
+		t.Fatalf("客服应有客服工作台+RAG知识库2个菜单: %v", menus)
 	}
 	// 客服访问员工管理 403
 	if code, _ := call(t, ts, "GET", "/api/admin/staff", svcTk, nil); code != 403 {

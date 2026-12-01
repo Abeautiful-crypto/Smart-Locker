@@ -101,7 +101,7 @@ func CalcFee(r *Rule, size string, start, end time.Time) (int, int) {
 	if end.Before(start) {
 		end = start
 	}
-	minutes := int(math.Ceil(end.Sub(start).Minutes()))
+	minutes := int(math.Ceil(end.Sub(start).Minutes())) //时间差变成计分钟数
 	if minutes <= r.FreeMinutes {
 		return 0, minutes
 	}

@@ -1018,6 +1018,50 @@ func (s *MySQLStore) ListKB(ctx context.Context) ([]map[string]string, error) {
 	return out, rows.Err()
 }
 
+// ---------- RAG 向量知识库 ----------
+
+func scanRAG(rows *sql.Rows) ([]*RAGDoc, error) {
+	out := []*RAGDoc{}
+	for rows.Next() {
+		d := &RAGDoc{}
+		if err := rows.Scan(&d.ID, &d.Question, &d.Answer, &d.Keywords, &d.Embedding, &d.Enabled, &d.CreatedAt, &d.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
+func (s *MySQLStore) ListRAG(ctx context.Context) ([]*RAGDoc, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT id,question,answer,keywords,embedding,enabled,created_at,updated_at FROM rag_docs WHERE enabled=1 ORDER BY id")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanRAG(rows)
+}
+
+func (s *MySQLStore) CreateRAG(ctx context.Context, d *RAGDoc) error {
+	res, err := s.db.ExecContext(ctx, "INSERT INTO rag_docs(question,answer,keywords,embedding,enabled) VALUES(?,?,?,?,1)",
+		d.Question, d.Answer, d.Keywords, d.Embedding)
+	if err != nil {
+		return err
+	}
+	d.ID, _ = res.LastInsertId()
+	return nil
+}
+
+func (s *MySQLStore) UpdateRAG(ctx context.Context, d *RAGDoc) error {
+	_, err := s.db.ExecContext(ctx, "UPDATE rag_docs SET question=?,answer=?,keywords=?,embedding=?,enabled=? WHERE id=?",
+		d.Question, d.Answer, d.Keywords, d.Embedding, d.Enabled, d.ID)
+	return err
+}
+
+func (s *MySQLStore) DeleteRAG(ctx context.Context, id int64) error {
+	_, err := s.db.ExecContext(ctx, "DELETE FROM rag_docs WHERE id=?", id)
+	return err
+}
+
 // ---------- 客服会话 ----------
 
 func (s *MySQLStore) AppendMessage(ctx context.Context, m *ChatMessage) error {

@@ -272,6 +272,10 @@ func (s *Server) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/admin/cs/sessions", s.handleAdminCSSessions)
 	mux.HandleFunc("GET /api/admin/cs/messages", s.handleAdminCSMessages)
 	mux.HandleFunc("POST /api/admin/cs/reply", s.handleAdminCSReply)
+	mux.HandleFunc("GET /api/admin/rag", s.handleAdminRAGList)
+	mux.HandleFunc("POST /api/admin/rag", s.handleAdminRAGCreate)
+	mux.HandleFunc("PUT /api/admin/rag/{id}", s.handleAdminRAGUpdate)
+	mux.HandleFunc("DELETE /api/admin/rag/{id}", s.handleAdminRAGDelete)
 	mux.HandleFunc("GET /api/admin/tickets", s.handleAdminTickets)
 	mux.HandleFunc("POST /api/admin/tickets/{id}/resolve", s.handleAdminResolveTicket)
 }
@@ -288,9 +292,9 @@ func (s *Server) grantStaff(st *store.Staff) (string, error) {
 
 // 角色可见菜单（权限矩阵）
 var roleMenus = map[string][]string{
-	"super":      {"dashboard", "outlets", "monitor", "rules", "coupons", "orders", "revenue", "alerts", "staff", "cs"},
+	"super":      {"dashboard", "outlets", "monitor", "rules", "coupons", "orders", "revenue", "alerts", "staff", "cs", "rag"},
 	"site_admin": {"dashboard", "monitor", "orders", "revenue", "alerts"},
-	"service":    {"cs"},
+	"service":    {"cs", "rag"},
 }
 
 func menusOf(role string) []string {

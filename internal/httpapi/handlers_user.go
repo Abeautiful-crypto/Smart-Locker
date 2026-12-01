@@ -1,6 +1,8 @@
 package httpapi
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
@@ -379,6 +381,7 @@ type createOrderReq struct {
 	Size             string `json:"size"`
 	PayMode          string `json:"payMode"`
 	CouponInstanceID int64  `json:"couponInstanceId"`
+	PayChannel       string `json:"payChannel"` // wechat / alipay
 }
 
 // handleCreateOrder 支付成功→分配柜格→生成订单与取件码（模拟柜门弹开）
@@ -465,7 +468,11 @@ func (s *Server) handleCreateOrder(w http.ResponseWriter, r *http.Request) {
 	if req.PayMode == biz.PayDeposit {
 		paidFen = deposit
 	}
-	_ = s.st.AddPayment(r.Context(), &store.Payment{OrderNo: order.OrderNo, Kind: req.PayMode, AmountFen: paidFen, Channel: "wechat_mock", Status: "paid"})
+	channel := req.PayChannel
+	if channel != "wechat" && channel != "alipay" {
+		channel = "wechat"
+	}
+	_ = s.st.AddPayment(r.Context(), &store.Payment{OrderNo: order.OrderNo, Kind: req.PayMode, AmountFen: paidFen, Channel: channel + "_mock", Status: "paid"})
 	// 营收流水：收款在支付成功时记 income，结算时只记 refund/extra；净收入=income-refund+extra
 	_ = s.st.AddRevenue(r.Context(), &store.RevenueRecord{OutletID: req.OutletID, GroupID: locker.GroupID, OrderID: order.ID, Kind: "income", AmountFen: paidFen})
 	// 柜格关联订单
@@ -1062,9 +1069,9 @@ func (s *Server) handleChatState(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	cs, _ := s.st.GetChatSession(r.Context(), claims.refID)
+	state := s.maybeResetIdleAgent(r.Context(), claims.refID)
 	writeJSON(w, 200, map[string]any{
-		"state": cs.State, "duty": s.DutyOn(time.Now()),
+		"state": state, "duty": s.DutyOn(time.Now()),
 		"channel": "websocket", "fallback": "http-polling",
 	})
 }
@@ -1073,7 +1080,58 @@ type chatSendReq struct {
 	Content string `json:"content"`
 }
 
-// handleChatSend 智能客服：知识库打分命中直接回答；未命中按在岗状态转人工或记工单
+// maybeResetIdleAgent 人工接待/排队超过 10 分钟无消息 → 自动切回智能客服
+func (s *Server) maybeResetIdleAgent(ctx context.Context, userID int64) string {
+	cs, err := s.st.GetChatSession(ctx, userID)
+	if err != nil || cs == nil || (cs.State != "agent" && cs.State != "waiting") {
+		if cs != nil {
+			return cs.State
+		}
+		return "bot"
+	}
+	if time.Since(cs.UpdatedAt) >= 10*time.Minute {
+		_ = s.st.SetChatState(ctx, userID, "bot")
+		_ = s.st.AppendMessage(ctx, &store.ChatMessage{UserID: userID, Sender: "system",
+			Content: "人工会话已空闲 10 分钟，已自动切回智能客服。您可继续提问。", Channel: "local"})
+		return "bot"
+	}
+	return cs.State
+}
+
+// ragAnswer 用 RAG 向量知识库检索答案（nil 表示未命中）
+func (s *Server) ragAnswer(ctx context.Context, question string) (*string, error) {
+	docs, _ := s.st.ListRAG(ctx) // 空库/失败时仍走 legacy KB 关键词兜底
+
+	items := make([]biz.RagItem, 0, len(docs))
+	for _, d := range docs {
+		it := biz.RagItem{ID: d.ID, Question: d.Question, Keywords: d.Keywords, Answer: d.Answer}
+		if d.Embedding != "" {
+			var vec []float64
+			if json.Unmarshal([]byte(d.Embedding), &vec) == nil {
+				it.Vector = vec
+			}
+		}
+		items = append(items, it)
+	}
+	kbList, kbErr := s.st.ListKB(ctx)
+	if kbErr != nil {
+		return nil, kbErr
+	}
+	legacy := make([]biz.KBItem, 0, len(kbList))
+	for _, e := range kbList {
+		legacy = append(legacy, biz.KBItem{Category: e["category"], Keywords: e["keywords"], Answer: e["answer"]})
+	}
+	ragHit, kbHit := biz.MatchKBWithRAG(items, legacy, question)
+	switch {
+	case ragHit != nil:
+		return &ragHit.Answer, nil
+	case kbHit != nil:
+		return &kbHit.Answer, nil
+	}
+	return nil, nil
+}
+
+// handleChatSend 智能客服：RAG 向量检索 + 关键词兜底；未命中按在岗状态转人工或记工单
 func (s *Server) handleChatSend(w http.ResponseWriter, r *http.Request) {
 	claims, ok := s.userAuthWrap(w, r)
 	if !ok {
@@ -1088,28 +1146,23 @@ func (s *Server) handleChatSend(w http.ResponseWriter, r *http.Request) {
 	_ = s.st.AppendMessage(ctx, &store.ChatMessage{UserID: claims.refID, Sender: "user", Content: req.Content, Channel: "http"})
 	notifyUserMessage(claims.refID, "user", req.Content)
 
-	cs, _ := s.st.GetChatSession(ctx, claims.refID)
-	if cs.State == "agent" {
-		// 人工接待中，等待客服回复
+	state := s.maybeResetIdleAgent(ctx, claims.refID)
+	if state == "agent" {
 		writeJSON(w, 200, map[string]any{"ok": true, "state": "agent"})
 		return
 	}
-	if cs.State == "waiting" {
+	if state == "waiting" {
 		writeJSON(w, 200, map[string]any{"ok": true, "state": "waiting", "note": "排队中，人工客服接入后回复"})
 		return
 	}
-	// 智能客服应答：知识库匹配（不展示来源）
-	kbList, err := s.st.ListKB(ctx)
-	if err != nil {
+	// 智能客服应答：RAG 向量检索（不展示来源）
+	answer, kbErr := s.ragAnswer(ctx, req.Content)
+	if kbErr != nil {
 		writeErr(w, 500, "知识库不可用")
 		return
 	}
-	entries := make([]biz.KBItem, 0, len(kbList))
-	for _, e := range kbList {
-		entries = append(entries, biz.KBItem{Category: e["category"], Keywords: e["keywords"], Answer: e["answer"]})
-	}
-	if hit := biz.MatchKB(entries, req.Content); hit != nil {
-		_ = s.st.AppendMessage(ctx, &store.ChatMessage{UserID: claims.refID, Sender: "bot", Content: hit.Answer, Channel: "websocket"})
+	if answer != nil {
+		_ = s.st.AppendMessage(ctx, &store.ChatMessage{UserID: claims.refID, Sender: "bot", Content: *answer, Channel: "websocket"})
 		writeJSON(w, 200, map[string]any{"ok": true, "answered": true, "state": "bot"})
 		return
 	}

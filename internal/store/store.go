@@ -175,6 +175,18 @@ type ChatMessage struct {
 	CreatedAt time.Time
 }
 
+// RAGDoc 向量知识库条目
+type RAGDoc struct {
+	ID        int64
+	Question  string
+	Answer    string
+	Keywords  string
+	Embedding string // 256 维向量 JSON
+	Enabled   bool
+	CreatedAt time.Time
+	UpdatedAt time.Time
+}
+
 type ChatSession struct {
 	UserID    int64
 	State     string // bot / waiting / agent
@@ -302,6 +314,11 @@ type Store interface {
 
 	// 知识库
 	ListKB(ctx context.Context) ([]map[string]string, error)
+	// RAG 向量知识库
+	ListRAG(ctx context.Context) ([]*RAGDoc, error)
+	CreateRAG(ctx context.Context, d *RAGDoc) error
+	UpdateRAG(ctx context.Context, d *RAGDoc) error
+	DeleteRAG(ctx context.Context, id int64) error
 
 	// 客服会话
 	AppendMessage(ctx context.Context, m *ChatMessage) error

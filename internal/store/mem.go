@@ -26,6 +26,7 @@ type MemStore struct {
 	alerts     map[int64]*Alert
 	tickets    map[int64]*Ticket
 	kb         []map[string]string
+	ragDocs    map[int64]*RAGDoc
 	messages   []*ChatMessage
 	chatSess   map[int64]*ChatSession
 	payments   []*Payment
@@ -39,7 +40,7 @@ func NewMem() *MemStore {
 		outlets: map[int64]*Outlet{}, groups: map[int64]*Group{}, lockers: map[int64]*Locker{},
 		rules: map[int64]*Rule{}, orders: map[int64]*Order{}, couponDefs: map[int64]*CouponDef{},
 		couponIns: map[int64]*CouponInstance{}, alerts: map[int64]*Alert{}, tickets: map[int64]*Ticket{},
-		chatSess: map[int64]*ChatSession{}, kb: []map[string]string{},
+		chatSess: map[int64]*ChatSession{}, kb: []map[string]string{}, ragDocs: map[int64]*RAGDoc{},
 	}
 }
 
@@ -751,6 +752,44 @@ func (m *MemStore) ListKB(_ context.Context) ([]map[string]string, error) {
 		out = append(out, map[string]string{"category": e["category"], "keywords": e["keywords"], "answer": e["answer"]})
 	}
 	return out, nil
+}
+
+// RAG 向量知识库（内存实现）
+func (m *MemStore) ListRAG(_ context.Context) ([]*RAGDoc, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := []*RAGDoc{}
+	for _, d := range m.ragDocs {
+		if d.Enabled {
+			c := *d
+			out = append(out, &c)
+		}
+	}
+	return out, nil
+}
+func (m *MemStore) CreateRAG(_ context.Context, d *RAGDoc) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	d.ID = m.nextID()
+	c := *d
+	m.ragDocs[d.ID] = &c
+	return nil
+}
+func (m *MemStore) UpdateRAG(_ context.Context, d *RAGDoc) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.ragDocs[d.ID]; !ok {
+		return ErrNotFound
+	}
+	c := *d
+	m.ragDocs[d.ID] = &c
+	return nil
+}
+func (m *MemStore) DeleteRAG(_ context.Context, id int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.ragDocs, id)
+	return nil
 }
 
 // SeedKB 测试辅助：写入知识库条目
