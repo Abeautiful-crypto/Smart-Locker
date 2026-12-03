@@ -116,6 +116,7 @@ func (s *Server) handleUserLogin(w http.ResponseWriter, r *http.Request) {
 		"hasPickupPwd": u.PickupPwd != "", "hasLoginPwd": u.LoginPwd != "", "isNew": isNew})
 }
 
+// 退出登录
 func (s *Server) handleUserLogout(w http.ResponseWriter, r *http.Request) {
 	claims, err := s.authUser(r)
 	if err != nil {
@@ -128,6 +129,7 @@ func (s *Server) handleUserLogout(w http.ResponseWriter, r *http.Request) {
 
 // userAuthWrap 由 server.go 统一提供
 
+// 判断token是否还有效
 func (s *Server) handleUserMe(w http.ResponseWriter, r *http.Request) {
 	claims, ok := s.userAuthWrap(w, r)
 	if !ok {
@@ -220,6 +222,7 @@ func (s *Server) handleCities(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, out)
 }
 
+// 网点列表
 func (s *Server) handleListOutlets(w http.ResponseWriter, r *http.Request) {
 	city := r.URL.Query().Get("city")
 	outs, err := s.st.ListOutlets(r.Context(), store.OutletFilter{City: city, Status: "normal"})
@@ -243,6 +246,7 @@ func (s *Server) handleListOutlets(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, res)
 }
 
+// 网点详情接口
 func (s *Server) handleOutletDetail(w http.ResponseWriter, r *http.Request) {
 	id, err := pathID(r, "id")
 	if err != nil {
@@ -487,7 +491,7 @@ func (s *Server) handleCreateOrder(w http.ResponseWriter, r *http.Request) {
 }
 
 // ---------- 订单查询 ----------
-
+// 把订单对象转成前端 JSON
 func orderJSON(o *store.Order) map[string]any {
 	m := map[string]any{
 		"id": o.ID, "orderNo": o.OrderNo, "outletId": o.OutletID, "lockerId": o.LockerID, "size": o.Size,
@@ -504,6 +508,7 @@ func orderJSON(o *store.Order) map[string]any {
 	return m
 }
 
+// 订单列表
 func (s *Server) handleCurrentOrders(w http.ResponseWriter, r *http.Request) {
 	claims, ok := s.userAuthWrap(w, r)
 	if !ok {

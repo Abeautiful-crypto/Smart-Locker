@@ -1185,7 +1185,7 @@ func (s *MySQLStore) ListRevenue(ctx context.Context, outletID int64, from, to t
 }
 
 func (s *MySQLStore) SumRevenue(ctx context.Context, outletID int64, from, to time.Time) (income, refund, extra int, err error) {
-	q := "SELECT kind, IFNULL(SUM(amount_fen),0) FROM revenue_records WHERE created_at>=? AND created_at<=?"
+	q := "SELECT kind, IFNULL(SUM(amount_fen),0) FROM revenue_records WHERE created_at>=? AND created_at<=?" //查某一时间的收入、退款、补交三个合计
 	var args []any = []any{from, to}
 	if outletID > 0 {
 		q += " AND outlet_id=?"

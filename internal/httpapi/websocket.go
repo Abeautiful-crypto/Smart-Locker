@@ -7,8 +7,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/gorilla/websocket"
 	"smart-locker/internal/store"
+
+	"github.com/gorilla/websocket"
 )
 
 // wsHub 维护在线连接：key 为 "u:<userID>" 或 "a:<token>"。
@@ -46,6 +47,7 @@ func (h *wsHub) remove(key string, c *websocket.Conn) {
 	}
 }
 
+// 广播函数
 func (h *wsHub) broadcast(key string, payload any) {
 	h.mu.RLock()
 	targets := make([]*websocket.Conn, 0, len(h.conns[key]))
