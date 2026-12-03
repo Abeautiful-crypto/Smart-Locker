@@ -43,14 +43,20 @@ func (s *Server) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "账号或密码错误")
 		return
 	}
-	tk, err := s.grantStaff(r.Context(), st.ID)
+	tk, err := s.grantStaff(st)
 	if err != nil {
 		writeErr(w, 500, "会话创建失败")
 		return
 	}
+	scopeName := ""
+	if st.ScopeOutletID > 0 {
+		if o, err := s.st.GetOutlet(r.Context(), st.ScopeOutletID); err == nil {
+			scopeName = o.Name + " · " + o.Address
+		}
+	}
 	writeJSON(w, 200, map[string]any{
 		"token": tk, "name": st.Name, "role": st.Role, "menus": menusOf(st.Role),
-		"scopeOutletId": st.ScopeOutletID, "account": st.Account,
+		"scopeOutletId": st.ScopeOutletID, "scopeOutletName": scopeName, "account": st.Account,
 	})
 }
 
@@ -60,7 +66,7 @@ func (s *Server) handleAdminLogout(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 401, err.Error())
 		return
 	}
-	_ = s.st.DeleteSession(r.Context(), claims.Token)
+	_ = s.st.IncrTokenVer(r.Context(), "staff", claims.Staff.ID)
 	writeJSON(w, 200, map[string]bool{"ok": true})
 }
 
@@ -1013,6 +1019,7 @@ func (s *Server) handleAdminStaffRole(w http.ResponseWriter, r *http.Request) {
 	}
 	// 角色变更 → 登录态立即失效
 	_ = s.st.DeleteSessionsFor(r.Context(), "staff", id)
+	_ = s.st.IncrTokenVer(r.Context(), "staff", id)
 	writeJSON(w, 200, map[string]bool{"ok": true})
 }
 
@@ -1043,6 +1050,7 @@ func (s *Server) handleAdminStaffResetPwd(w http.ResponseWriter, r *http.Request
 		return
 	}
 	_ = s.st.DeleteSessionsFor(r.Context(), "staff", id)
+	_ = s.st.IncrTokenVer(r.Context(), "staff", id)
 	writeJSON(w, 200, map[string]bool{"ok": true})
 }
 
@@ -1074,6 +1082,7 @@ func (s *Server) handleAdminStaffToggle(w http.ResponseWriter, r *http.Request) 
 	}
 	if req.Status == "disabled" {
 		_ = s.st.DeleteSessionsFor(r.Context(), "staff", id)
+		_ = s.st.IncrTokenVer(r.Context(), "staff", id)
 	}
 	writeJSON(w, 200, map[string]bool{"ok": true})
 }
@@ -1120,7 +1129,7 @@ func (s *Server) handleAdminCSSessions(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 401, err.Error())
 		return
 	}
-	if err := s.requireRole(claims, "service"); err != nil {
+	if err := s.requireRole(claims, "service", "super"); err != nil {
 		writeErr(w, 403, err.Error())
 		return
 	}
@@ -1132,11 +1141,12 @@ func (s *Server) handleAdminCSSessions(w http.ResponseWriter, r *http.Request) {
 	pending, _ := s.st.ListTickets(r.Context(), "pending")
 	out := []map[string]any{}
 	for _, cs := range sessions {
-		name := ""
+		name, avatar := "", ""
 		if u, err := s.st.GetUserByID(r.Context(), cs.UserID); err == nil {
 			name = maskPhone(u.Phone)
+			avatar = u.Avatar
 		}
-		out = append(out, map[string]any{"userId": cs.UserID, "userName": name, "state": cs.State,
+		out = append(out, map[string]any{"userId": cs.UserID, "userName": name, "avatar": avatar, "state": cs.State,
 			"updatedAt": cs.UpdatedAt.Format("2006-01-02 15:04:05"), "online": cs.State != "bot"})
 	}
 	writeJSON(w, 200, map[string]any{"sessions": out, "pendingTickets": len(pending)})
@@ -1155,7 +1165,7 @@ func (s *Server) handleAdminCSMessages(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 401, err.Error())
 		return
 	}
-	if err := s.requireRole(claims, "service"); err != nil {
+	if err := s.requireRole(claims, "service", "super"); err != nil {
 		writeErr(w, 403, err.Error())
 		return
 	}
@@ -1202,6 +1212,7 @@ func (s *Server) handleAdminCSReply(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = s.st.SetChatState(r.Context(), req.UserID, "agent")
 	_ = s.st.AppendMessage(r.Context(), &store.ChatMessage{UserID: req.UserID, Sender: "agent", Content: req.Content, Channel: "websocket"})
+	notifyUserMessage(req.UserID, "agent", req.Content)
 	writeJSON(w, 200, map[string]bool{"ok": true})
 }
 
@@ -1211,7 +1222,7 @@ func (s *Server) handleAdminTickets(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 401, err.Error())
 		return
 	}
-	if err := s.requireRole(claims, "service"); err != nil {
+	if err := s.requireRole(claims, "service", "super"); err != nil {
 		writeErr(w, 403, err.Error())
 		return
 	}
@@ -1226,9 +1237,11 @@ func (s *Server) handleAdminTickets(w http.ResponseWriter, r *http.Request) {
 		if u, err := s.st.GetUserByID(r.Context(), t.UserID); err == nil {
 			user = maskPhone(u.Phone)
 		}
+		// 兼容历史脏数据：早期误把 URL 编码的中文写入库，返回时解码一次
+		question := decodePercentText(t.Question)
 		m := map[string]any{
-			"id": t.ID, "ticketNo": t.TicketNo, "user": user, "question": t.Question,
-			"category": t.Category, "status": t.Status, "reply": t.Reply,
+			"id": t.ID, "ticketNo": t.TicketNo, "user": user, "question": question,
+			"category": t.Category, "status": t.Status, "reply": decodePercentText(t.Reply),
 			"time": t.CreatedAt.Format("2006-01-02 15:04"),
 		}
 		out = append(out, m)

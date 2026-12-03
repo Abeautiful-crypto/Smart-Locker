@@ -1,6 +1,8 @@
 package httpapi
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
@@ -39,12 +41,15 @@ func (s *Server) handleSendCode(w http.ResponseWriter, r *http.Request) {
 }
 
 type userLoginReq struct {
-	Phone string `json:"phone"`
-	Code  string `json:"code"`
-	Agree bool   `json:"agree"`
+	Phone    string `json:"phone"`
+	Code     string `json:"code"`
+	Password string `json:"password"`
+	Mode     string `json:"mode"` // password（默认，需已设置密码） / code（忘记密码兜底）
+	Agree    bool   `json:"agree"`
 }
 
-// handleUserLogin 手机号+验证码登录，未注册自动注册；必须勾选协议
+// handleUserLogin 手机号+密码登录（默认）；忘记密码可用验证码 1234 登录。
+// 两种方式均：未注册自动注册；必须勾选协议。
 func (s *Server) handleUserLogin(w http.ResponseWriter, r *http.Request) {
 	var req userLoginReq
 	if err := readJSON(r, &req); err != nil {
@@ -55,16 +60,22 @@ func (s *Server) handleUserLogin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "手机号格式不正确")
 		return
 	}
-	if req.Code != "1234" {
-		writeErr(w, 400, "验证码错误")
-		return
-	}
 	if !req.Agree {
 		writeErr(w, 400, "请先阅读并同意用户协议与隐私政策")
 		return
 	}
+	mode := req.Mode
+	if mode == "" {
+		// 兼容旧客户端：传了 code 走验证码，否则默认密码
+		mode = "password"
+		if req.Code != "" {
+			mode = "code"
+		}
+	}
 	u, err := s.st.GetUserByPhone(r.Context(), req.Phone)
-	if errors.Is(err, store.ErrNotFound) {
+	isNew := errors.Is(err, store.ErrNotFound)
+	if isNew {
+		// 新用户自动注册（两种模式均可）。CreateUser 写入统一初始密码 123456。
 		u, err = s.st.CreateUser(r.Context(), req.Phone)
 		if err != nil {
 			writeErr(w, 500, "注册失败")
@@ -74,26 +85,51 @@ func (s *Server) handleUserLogin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "查询失败")
 		return
 	}
-	tk, err := s.grantUser(r.Context(), u.ID)
+	switch mode {
+	case "password":
+		// 新用户用初始密码 123456 直接注册登录；老用户需密码正确
+		if isNew && req.Password == "123456" {
+			// 注册即用初始密码，放行
+		} else if u.LoginPwd == "" || u.LoginPwd != s.hashPwd(req.Password) {
+			writeErr(w, 400, "手机号或密码错误（忘记密码可用验证码登录）")
+			return
+		}
+	case "code":
+		if req.Code != "1234" {
+			writeErr(w, 400, "验证码错误")
+			return
+		}
+	default:
+		writeErr(w, 400, "登录方式不支持")
+		return
+	}
+	// 每次登录视为新一轮会话：客服接待状态重置为智能客服，
+	// 避免上次转的人工接待状态带到下次登录。
+	_ = s.st.SetChatState(r.Context(), u.ID, "bot")
+
+	tk, err := s.grantUser(u)
 	if err != nil {
 		writeErr(w, 500, "会话创建失败")
 		return
 	}
-	writeJSON(w, 200, map[string]any{"token": tk, "phone": u.Phone, "userId": u.ID, "hasPickupPwd": u.PickupPwd != ""})
+	writeJSON(w, 200, map[string]any{"token": tk, "phone": u.Phone, "userId": u.ID, "avatar": u.Avatar,
+		"hasPickupPwd": u.PickupPwd != "", "hasLoginPwd": u.LoginPwd != "", "isNew": isNew})
 }
 
+// 退出登录
 func (s *Server) handleUserLogout(w http.ResponseWriter, r *http.Request) {
 	claims, err := s.authUser(r)
 	if err != nil {
 		writeErr(w, 401, err.Error())
 		return
 	}
-	_ = s.st.DeleteSession(r.Context(), claims.Token)
+	_ = s.st.IncrTokenVer(r.Context(), "user", claims.refID)
 	writeJSON(w, 200, map[string]bool{"ok": true})
 }
 
 // userAuthWrap 由 server.go 统一提供
 
+// 判断token是否还有效
 func (s *Server) handleUserMe(w http.ResponseWriter, r *http.Request) {
 	claims, ok := s.userAuthWrap(w, r)
 	if !ok {
@@ -124,6 +160,51 @@ func (s *Server) handleSetPickupPwd(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]bool{"ok": true})
 }
 
+// handleSetAvatar 设置用户头像（emoji 或短标识）
+func (s *Server) handleSetAvatar(w http.ResponseWriter, r *http.Request) {
+	claims, ok := s.userAuthWrap(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		Avatar string `json:"avatar"`
+	}
+	if err := readJSON(r, &req); err != nil || req.Avatar == "" {
+		writeErr(w, 400, "头像不能为空")
+		return
+	}
+	// 支持 emoji（≤4 字符）或压缩后的图片 data URL（VARCHAR(16000) 约 12KB）
+	if len(req.Avatar) > 12*1024 || (len([]rune(req.Avatar)) > 4 && !strings.HasPrefix(req.Avatar, "data:image/")) {
+		writeErr(w, 400, "头像格式不正确或过大")
+		return
+	}
+	if err := s.st.SetAvatar(r.Context(), claims.refID, req.Avatar); err != nil {
+		writeErr(w, 500, "保存失败")
+		return
+	}
+	writeJSON(w, 200, map[string]bool{"ok": true})
+}
+
+// handleSetLoginPwd 设置/修改登录密码（需已登录）
+func (s *Server) handleSetLoginPwd(w http.ResponseWriter, r *http.Request) {
+	claims, ok := s.userAuthWrap(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		Password string `json:"password"`
+	}
+	if err := readJSON(r, &req); err != nil || len(req.Password) < 6 {
+		writeErr(w, 400, "登录密码至少6位")
+		return
+	}
+	if err := s.st.SetLoginPwd(r.Context(), claims.refID, s.hashPwd(req.Password)); err != nil {
+		writeErr(w, 500, "保存失败")
+		return
+	}
+	writeJSON(w, 200, map[string]bool{"ok": true})
+}
+
 // ---------- 网点 ----------
 
 // handleCities 已开通服务的城市与空闲柜格数
@@ -141,6 +222,7 @@ func (s *Server) handleCities(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, out)
 }
 
+// 网点列表
 func (s *Server) handleListOutlets(w http.ResponseWriter, r *http.Request) {
 	city := r.URL.Query().Get("city")
 	outs, err := s.st.ListOutlets(r.Context(), store.OutletFilter{City: city, Status: "normal"})
@@ -164,6 +246,7 @@ func (s *Server) handleListOutlets(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, res)
 }
 
+// 网点详情接口
 func (s *Server) handleOutletDetail(w http.ResponseWriter, r *http.Request) {
 	id, err := pathID(r, "id")
 	if err != nil {
@@ -189,10 +272,18 @@ func (s *Server) handleOutletDetail(w http.ResponseWriter, r *http.Request) {
 			bySize[l.Size]++
 		}
 	}
+	// 柜格明细（编号+规格+状态），供柜机端/用户端/后台实时展示
+	cabinets := []map[string]any{}
+	for _, l := range lockers {
+		cabinets = append(cabinets, map[string]any{
+			"id": l.ID, "code": l.Code, "size": l.Size, "status": l.Status,
+			"groupId": l.GroupID, "faultSource": l.FaultSource, "problem": l.FaultNote,
+		})
+	}
 	writeJSON(w, 200, map[string]any{
 		"id": o.ID, "name": o.Name, "address": o.Address, "city": o.City, "status": o.Status,
 		"lat": o.Lat, "lng": o.Lng,
-		"groups": groups, "idleBySize": bySize, "byStatus": byStatus,
+		"groups": groups, "idleBySize": bySize, "byStatus": byStatus, "cabinets": cabinets,
 	})
 }
 
@@ -294,6 +385,7 @@ type createOrderReq struct {
 	Size             string `json:"size"`
 	PayMode          string `json:"payMode"`
 	CouponInstanceID int64  `json:"couponInstanceId"`
+	PayChannel       string `json:"payChannel"` // wechat / alipay
 }
 
 // handleCreateOrder 支付成功→分配柜格→生成订单与取件码（模拟柜门弹开）
@@ -380,7 +472,13 @@ func (s *Server) handleCreateOrder(w http.ResponseWriter, r *http.Request) {
 	if req.PayMode == biz.PayDeposit {
 		paidFen = deposit
 	}
-	_ = s.st.AddPayment(r.Context(), &store.Payment{OrderNo: order.OrderNo, Kind: req.PayMode, AmountFen: paidFen, Channel: "wechat_mock", Status: "paid"})
+	channel := req.PayChannel
+	if channel != "wechat" && channel != "alipay" {
+		channel = "wechat"
+	}
+	_ = s.st.AddPayment(r.Context(), &store.Payment{OrderNo: order.OrderNo, Kind: req.PayMode, AmountFen: paidFen, Channel: channel + "_mock", Status: "paid"})
+	// 营收流水：收款在支付成功时记 income，结算时只记 refund/extra；净收入=income-refund+extra
+	_ = s.st.AddRevenue(r.Context(), &store.RevenueRecord{OutletID: req.OutletID, GroupID: locker.GroupID, OrderID: order.ID, Kind: "income", AmountFen: paidFen})
 	// 柜格关联订单
 	locker.CurrentOrderID = order.ID
 	_ = s.st.UpdateLocker(r.Context(), locker)
@@ -393,7 +491,7 @@ func (s *Server) handleCreateOrder(w http.ResponseWriter, r *http.Request) {
 }
 
 // ---------- 订单查询 ----------
-
+// 把订单对象转成前端 JSON
 func orderJSON(o *store.Order) map[string]any {
 	m := map[string]any{
 		"id": o.ID, "orderNo": o.OrderNo, "outletId": o.OutletID, "lockerId": o.LockerID, "size": o.Size,
@@ -410,6 +508,7 @@ func orderJSON(o *store.Order) map[string]any {
 	return m
 }
 
+// 订单列表
 func (s *Server) handleCurrentOrders(w http.ResponseWriter, r *http.Request) {
 	claims, ok := s.userAuthWrap(w, r)
 	if !ok {
@@ -553,6 +652,29 @@ type pickupReq struct {
 	Password string `json:"password"`
 }
 
+// handleKioskPickup 柜机触屏端取件：公共设备无用户登录，凭 6 位取件码开柜。
+// 取件码本身即为凭证（存件成功页/我的订单展示），无需也不应要求 C 端登录。
+func (s *Server) handleKioskPickup(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Code string `json:"code"`
+	}
+	if err := readJSON(r, &req); err != nil || len(req.Code) != 6 {
+		writeErr(w, 400, "请输入6位取件码")
+		return
+	}
+	order, err := s.st.GetOrderByCode(r.Context(), req.Code, true)
+	if err != nil || order == nil {
+		writeErr(w, 400, "取件码错误或订单已结束")
+		return
+	}
+	lk, _ := s.st.GetLocker(r.Context(), order.LockerID)
+	lockerCode := ""
+	if lk != nil {
+		lockerCode = lk.Code
+	}
+	writeJSON(w, 200, map[string]any{"orderId": order.ID, "orderNo": order.OrderNo, "lockerCode": lockerCode, "note": "校验通过，柜门已弹开"})
+}
+
 // handlePickup 取件验证：取件码/扫码/人脸/密码任一通过即开柜
 func (s *Server) handlePickup(w http.ResponseWriter, r *http.Request) {
 	claims, ok := s.userAuthWrap(w, r)
@@ -684,13 +806,12 @@ func (s *Server) settleOrder(r *http.Request, o *store.Order, method string) (*b
 	if settle.RefundFen > 0 {
 		_ = s.st.AddPayment(r.Context(), &store.Payment{OrderNo: o.OrderNo, Kind: "refund", AmountFen: settle.RefundFen, Channel: "wechat_mock", Status: "refunded"})
 	}
-	// 营收流水：预付在收款时未记，这里按净收入记账（income=实收费用，refund=退款）
+	// 营收流水：income 已在支付时按实收记账，这里只记退款与补交
 	lk, _ := s.st.GetLocker(r.Context(), o.LockerID)
 	groupID := int64(0)
 	if lk != nil {
 		groupID = lk.GroupID
 	}
-	_ = s.st.AddRevenue(r.Context(), &store.RevenueRecord{OutletID: o.OutletID, GroupID: groupID, OrderID: o.ID, Kind: "income", AmountFen: settle.FeeFen})
 	if settle.RefundFen > 0 {
 		_ = s.st.AddRevenue(r.Context(), &store.RevenueRecord{OutletID: o.OutletID, GroupID: groupID, OrderID: o.ID, Kind: "refund", AmountFen: settle.RefundFen})
 	}
@@ -701,6 +822,46 @@ func (s *Server) settleOrder(r *http.Request, o *store.Order, method string) (*b
 }
 
 // handlePickupDone 取件关门→结算（多退少补）→柜格释放
+// doPickupDone 结算并释放柜格（共用逻辑）
+func (s *Server) doPickupDone(w http.ResponseWriter, r *http.Request, id int64) {
+	o, err := s.st.GetOrder(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeErr(w, 404, "订单不存在")
+		return
+	}
+	if err != nil || o.Status != "active" {
+		writeErr(w, 409, "订单已结束或状态不允许")
+		return
+	}
+	settle, err := s.settleOrder(r, o, "code")
+	if err != nil {
+		writeErr(w, 500, "结算失败")
+		return
+	}
+	if lk, err := s.st.GetLocker(r.Context(), o.LockerID); err == nil {
+		if settle.ExtraFen == 0 {
+			lk.Status = "idle"
+		}
+		lk.CurrentOrderID = 0
+		_ = s.st.UpdateLocker(r.Context(), lk)
+	}
+	writeJSON(w, 200, map[string]any{
+		"fee": settle.FeeFen, "coupon": settle.CouponFen, "refund": settle.RefundFen,
+		"extra": settle.ExtraFen, "kind": settle.Kind, "note": settle.Note,
+		"status": o.Status,
+	})
+}
+
+// handleKioskPickupDone 柜机端免登录结算：凭已开柜的订单 ID 关门结算
+func (s *Server) handleKioskPickupDone(w http.ResponseWriter, r *http.Request) {
+	id, err := pathID(r, "id")
+	if err != nil {
+		writeErr(w, 400, "参数错误")
+		return
+	}
+	s.doPickupDone(w, r, id)
+}
+
 func (s *Server) handlePickupDone(w http.ResponseWriter, r *http.Request) {
 	claims, ok := s.userAuthWrap(w, r)
 	if !ok {
@@ -716,29 +877,7 @@ func (s *Server) handlePickupDone(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "订单不存在")
 		return
 	}
-	if err != nil || o.Status != "active" {
-		writeErr(w, 409, "订单已结束或状态不允许")
-		return
-	}
-	settle, err := s.settleOrder(r, o, "code")
-	if err != nil {
-		writeErr(w, 500, "结算失败")
-		return
-	}
-	// 释放柜格
-	if lk, err := s.st.GetLocker(r.Context(), o.LockerID); err == nil {
-		if settle.ExtraFen == 0 {
-			lk.Status = "idle"
-		}
-		lk.CurrentOrderID = 0
-		_ = s.st.UpdateLocker(r.Context(), lk)
-	}
-	resp := map[string]any{
-		"fee": settle.FeeFen, "coupon": settle.CouponFen, "refund": settle.RefundFen,
-		"extra": settle.ExtraFen, "kind": settle.Kind, "note": settle.Note,
-		"status": o.Status,
-	}
-	writeJSON(w, 200, resp)
+	s.doPickupDone(w, r, id)
 }
 
 // handlePayExtra 补交差额后结束订单
@@ -849,6 +988,85 @@ func (s *Server) handleUserCoupons(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"usable": usable, "expired": expired})
 }
 
+// handleAvailableCoupons 领券中心：展示在售券（启用+有效期内）与剩余库存
+func (s *Server) handleAvailableCoupons(w http.ResponseWriter, r *http.Request) {
+	claims, ok := s.userAuthWrap(w, r)
+	if !ok {
+		return
+	}
+	defs, err := s.st.ListCouponDefs(r.Context())
+	if err != nil {
+		writeErr(w, 500, "查询失败")
+		return
+	}
+	now := time.Now()
+	mine, _ := s.st.ListUserCoupons(r.Context(), claims.refID)
+	claimed := map[int64]bool{}
+	for _, ci := range mine {
+		claimed[ci.DefID] = true
+	}
+	out := []map[string]any{}
+	for _, d := range defs {
+		if !d.Enabled || now.Before(d.ValidFrom) || now.After(d.ValidTo) {
+			continue
+		}
+		left := d.TotalCount - d.UsedCount
+		if left < 0 {
+			left = 0
+		}
+		name, valDesc := couponDefDisplay(d)
+		out = append(out, map[string]any{
+			"id": d.ID, "name": name, "valueDesc": valDesc, "type": d.Ctype,
+			"validTo": d.ValidTo.Format("2006-01-02"), "left": left, "total": d.TotalCount,
+			"claimed": claimed[d.ID], "soldOut": left <= 0,
+		})
+	}
+	writeJSON(w, 200, map[string]any{"coupons": out})
+}
+
+// couponDefDisplay 券定义展示文案
+func couponDefDisplay(d *store.CouponDef) (string, string) {
+	switch d.Ctype {
+	case biz.CouponDiscount:
+		return d.Name, fmtFrac(d.Value)
+	case biz.CouponHour:
+		return d.Name, fmtMinutes(d.Value)
+	case biz.CouponAmount:
+		return d.Name, fmtFen(d.Value)
+	}
+	return d.Name, "-"
+}
+
+// handleClaimCoupon 领券：每人限一张，库存为 0 停售（store 层原子保证）
+func (s *Server) handleClaimCoupon(w http.ResponseWriter, r *http.Request) {
+	claims, ok := s.userAuthWrap(w, r)
+	if !ok {
+		return
+	}
+	id, err := pathID(r, "id")
+	if err != nil {
+		writeErr(w, 400, "参数错误")
+		return
+	}
+	ci, err := s.st.ClaimCoupon(r.Context(), id, claims.refID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeErr(w, 404, "优惠券不存在或已停售")
+		} else {
+			writeErr(w, 400, "已领取过或库存不足，无法领取")
+		}
+		return
+	}
+	writeJSON(w, 200, map[string]any{"id": ci.ID, "name": couponDefName(ci), "note": "领取成功"})
+}
+
+func couponDefName(ci *store.CouponInstance) string {
+	if ci.Def != nil {
+		return ci.Def.Name
+	}
+	return "优惠券"
+}
+
 // ---------- 在线客服 ----------
 
 func (s *Server) handleChatState(w http.ResponseWriter, r *http.Request) {
@@ -856,9 +1074,9 @@ func (s *Server) handleChatState(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	cs, _ := s.st.GetChatSession(r.Context(), claims.refID)
+	state := s.maybeResetIdleAgent(r.Context(), claims.refID)
 	writeJSON(w, 200, map[string]any{
-		"state": cs.State, "duty": s.DutyOn(time.Now()),
+		"state": state, "duty": s.DutyOn(time.Now()),
 		"channel": "websocket", "fallback": "http-polling",
 	})
 }
@@ -867,7 +1085,58 @@ type chatSendReq struct {
 	Content string `json:"content"`
 }
 
-// handleChatSend 智能客服：知识库打分命中直接回答；未命中按在岗状态转人工或记工单
+// maybeResetIdleAgent 人工接待/排队超过 10 分钟无消息 → 自动切回智能客服
+func (s *Server) maybeResetIdleAgent(ctx context.Context, userID int64) string {
+	cs, err := s.st.GetChatSession(ctx, userID)
+	if err != nil || cs == nil || (cs.State != "agent" && cs.State != "waiting") {
+		if cs != nil {
+			return cs.State
+		}
+		return "bot"
+	}
+	if time.Since(cs.UpdatedAt) >= 10*time.Minute {
+		_ = s.st.SetChatState(ctx, userID, "bot")
+		_ = s.st.AppendMessage(ctx, &store.ChatMessage{UserID: userID, Sender: "system",
+			Content: "人工会话已空闲 10 分钟，已自动切回智能客服。您可继续提问。", Channel: "local"})
+		return "bot"
+	}
+	return cs.State
+}
+
+// ragAnswer 用 RAG 向量知识库检索答案（nil 表示未命中）
+func (s *Server) ragAnswer(ctx context.Context, question string) (*string, error) {
+	docs, _ := s.st.ListRAG(ctx) // 空库/失败时仍走 legacy KB 关键词兜底
+
+	items := make([]biz.RagItem, 0, len(docs))
+	for _, d := range docs {
+		it := biz.RagItem{ID: d.ID, Question: d.Question, Keywords: d.Keywords, Answer: d.Answer}
+		if d.Embedding != "" {
+			var vec []float64
+			if json.Unmarshal([]byte(d.Embedding), &vec) == nil {
+				it.Vector = vec
+			}
+		}
+		items = append(items, it)
+	}
+	kbList, kbErr := s.st.ListKB(ctx)
+	if kbErr != nil {
+		return nil, kbErr
+	}
+	legacy := make([]biz.KBItem, 0, len(kbList))
+	for _, e := range kbList {
+		legacy = append(legacy, biz.KBItem{Category: e["category"], Keywords: e["keywords"], Answer: e["answer"]})
+	}
+	ragHit, kbHit := biz.MatchKBWithRAG(items, legacy, question)
+	switch {
+	case ragHit != nil:
+		return &ragHit.Answer, nil
+	case kbHit != nil:
+		return &kbHit.Answer, nil
+	}
+	return nil, nil
+}
+
+// handleChatSend 智能客服：RAG 向量检索 + 关键词兜底；未命中按在岗状态转人工或记工单
 func (s *Server) handleChatSend(w http.ResponseWriter, r *http.Request) {
 	claims, ok := s.userAuthWrap(w, r)
 	if !ok {
@@ -880,29 +1149,25 @@ func (s *Server) handleChatSend(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := r.Context()
 	_ = s.st.AppendMessage(ctx, &store.ChatMessage{UserID: claims.refID, Sender: "user", Content: req.Content, Channel: "http"})
+	notifyUserMessage(claims.refID, "user", req.Content)
 
-	cs, _ := s.st.GetChatSession(ctx, claims.refID)
-	if cs.State == "agent" {
-		// 人工接待中，等待客服回复
+	state := s.maybeResetIdleAgent(ctx, claims.refID)
+	if state == "agent" {
 		writeJSON(w, 200, map[string]any{"ok": true, "state": "agent"})
 		return
 	}
-	if cs.State == "waiting" {
+	if state == "waiting" {
 		writeJSON(w, 200, map[string]any{"ok": true, "state": "waiting", "note": "排队中，人工客服接入后回复"})
 		return
 	}
-	// 智能客服应答：知识库匹配（不展示来源）
-	kbList, err := s.st.ListKB(ctx)
-	if err != nil {
+	// 智能客服应答：RAG 向量检索（不展示来源）
+	answer, kbErr := s.ragAnswer(ctx, req.Content)
+	if kbErr != nil {
 		writeErr(w, 500, "知识库不可用")
 		return
 	}
-	entries := make([]biz.KBItem, 0, len(kbList))
-	for _, e := range kbList {
-		entries = append(entries, biz.KBItem{Category: e["category"], Keywords: e["keywords"], Answer: e["answer"]})
-	}
-	if hit := biz.MatchKB(entries, req.Content); hit != nil {
-		_ = s.st.AppendMessage(ctx, &store.ChatMessage{UserID: claims.refID, Sender: "bot", Content: hit.Answer, Channel: "websocket"})
+	if answer != nil {
+		_ = s.st.AppendMessage(ctx, &store.ChatMessage{UserID: claims.refID, Sender: "bot", Content: *answer, Channel: "websocket"})
 		writeJSON(w, 200, map[string]any{"ok": true, "answered": true, "state": "bot"})
 		return
 	}

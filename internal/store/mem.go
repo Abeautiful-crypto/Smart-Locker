@@ -26,6 +26,7 @@ type MemStore struct {
 	alerts     map[int64]*Alert
 	tickets    map[int64]*Ticket
 	kb         []map[string]string
+	ragDocs    map[int64]*RAGDoc
 	messages   []*ChatMessage
 	chatSess   map[int64]*ChatSession
 	payments   []*Payment
@@ -39,7 +40,7 @@ func NewMem() *MemStore {
 		outlets: map[int64]*Outlet{}, groups: map[int64]*Group{}, lockers: map[int64]*Locker{},
 		rules: map[int64]*Rule{}, orders: map[int64]*Order{}, couponDefs: map[int64]*CouponDef{},
 		couponIns: map[int64]*CouponInstance{}, alerts: map[int64]*Alert{}, tickets: map[int64]*Ticket{},
-		chatSess: map[int64]*ChatSession{}, kb: []map[string]string{},
+		chatSess: map[int64]*ChatSession{}, kb: []map[string]string{}, ragDocs: map[int64]*RAGDoc{},
 	}
 }
 
@@ -60,7 +61,7 @@ func (m *MemStore) CreateUser(_ context.Context, phone string) (*User, error) {
 			return nil, ErrConflict
 		}
 	}
-	u := &User{ID: m.nextID(), Phone: phone, CreatedAt: time.Now()}
+	u := &User{ID: m.nextID(), Phone: phone, LoginPwd: DefaultLoginPwdHash, CreatedAt: time.Now()}
 	m.users[u.ID] = u
 	return cloneUser(u), nil
 }
@@ -94,6 +95,26 @@ func (m *MemStore) SetPickupPwd(_ context.Context, userID int64, hash string) er
 		return ErrNotFound
 	}
 	u.PickupPwd = hash
+	return nil
+}
+func (m *MemStore) SetAvatar(_ context.Context, userID int64, avatar string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	u, ok := m.users[userID]
+	if !ok {
+		return ErrNotFound
+	}
+	u.Avatar = avatar
+	return nil
+}
+func (m *MemStore) SetLoginPwd(_ context.Context, userID int64, hash string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	u, ok := m.users[userID]
+	if !ok {
+		return ErrNotFound
+	}
+	u.LoginPwd = hash
 	return nil
 }
 
@@ -210,6 +231,21 @@ func (m *MemStore) DeleteSessionsFor(_ context.Context, kind string, refID int64
 	for tk, sess := range m.sessions {
 		if sess.Kind == kind && sess.RefID == refID {
 			delete(m.sessions, tk)
+		}
+	}
+	return nil
+}
+
+func (m *MemStore) IncrTokenVer(_ context.Context, kind string, refID int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if kind == "staff" {
+		if st, ok := m.staff[refID]; ok {
+			st.TokenVer++
+		}
+	} else {
+		if u, ok := m.users[refID]; ok {
+			u.TokenVer++
 		}
 	}
 	return nil
@@ -539,6 +575,27 @@ func (m *MemStore) CreateCouponInstance(_ context.Context, ci *CouponInstance) e
 	return nil
 }
 
+func (m *MemStore) ClaimCoupon(_ context.Context, defID, userID int64) (*CouponInstance, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	d, ok := m.couponDefs[defID]
+	if !ok || !d.Enabled {
+		return nil, ErrNotFound
+	}
+	if d.UsedCount >= d.TotalCount {
+		return nil, ErrConflict // 库存已抢完
+	}
+	for _, ci := range m.couponIns {
+		if ci.DefID == defID && ci.UserID == userID {
+			return nil, ErrConflict // 每人限领一张
+		}
+	}
+	ci := &CouponInstance{ID: m.nextID(), DefID: defID, UserID: userID, Status: "usable"}
+	m.couponIns[ci.ID] = ci
+	d.UsedCount++
+	return cloneCouponInstance(ci, m.couponDefs), nil
+}
+
 func (m *MemStore) GetCouponInstance(_ context.Context, id int64) (*CouponInstance, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -695,6 +752,44 @@ func (m *MemStore) ListKB(_ context.Context) ([]map[string]string, error) {
 		out = append(out, map[string]string{"category": e["category"], "keywords": e["keywords"], "answer": e["answer"]})
 	}
 	return out, nil
+}
+
+// RAG 向量知识库（内存实现）
+func (m *MemStore) ListRAG(_ context.Context) ([]*RAGDoc, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := []*RAGDoc{}
+	for _, d := range m.ragDocs {
+		if d.Enabled {
+			c := *d
+			out = append(out, &c)
+		}
+	}
+	return out, nil
+}
+func (m *MemStore) CreateRAG(_ context.Context, d *RAGDoc) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	d.ID = m.nextID()
+	c := *d
+	m.ragDocs[d.ID] = &c
+	return nil
+}
+func (m *MemStore) UpdateRAG(_ context.Context, d *RAGDoc) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.ragDocs[d.ID]; !ok {
+		return ErrNotFound
+	}
+	c := *d
+	m.ragDocs[d.ID] = &c
+	return nil
+}
+func (m *MemStore) DeleteRAG(_ context.Context, id int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.ragDocs, id)
+	return nil
 }
 
 // SeedKB 测试辅助：写入知识库条目

@@ -67,6 +67,11 @@ func (s *MySQLStore) Migrate(ctx context.Context, dir string) error {
 		}
 		for _, stmt := range splitSQL(string(content)) {
 			if _, err := s.db.ExecContext(ctx, stmt); err != nil {
+				// 重复列/重复索引属幂等迁移的正常情况，忽略
+				msg := err.Error()
+				if strings.Contains(msg, "Duplicate column") || strings.Contains(msg, "Duplicate key") || strings.Contains(msg, "already exists") {
+					continue
+				}
 				return fmt.Errorf("执行 %s: %w", f, err)
 			}
 		}
@@ -105,7 +110,7 @@ func (s *MySQLStore) Close() error { return s.db.Close() }
 // ---------- 用户 ----------
 
 func (s *MySQLStore) CreateUser(ctx context.Context, phone string) (*User, error) {
-	res, err := s.db.ExecContext(ctx, "INSERT INTO users(phone) VALUES(?)", phone)
+	res, err := s.db.ExecContext(ctx, "INSERT INTO users(phone,login_pwd) VALUES(?,?)", phone, DefaultLoginPwdHash)
 	if err != nil {
 		if isDup(err) {
 			return nil, ErrConflict
@@ -113,12 +118,12 @@ func (s *MySQLStore) CreateUser(ctx context.Context, phone string) (*User, error
 		return nil, err
 	}
 	id, _ := res.LastInsertId()
-	return &User{ID: id, Phone: phone, CreatedAt: time.Now()}, nil
+	return &User{ID: id, Phone: phone, LoginPwd: DefaultLoginPwdHash, CreatedAt: time.Now()}, nil
 }
 
 func scanUser(row *sql.Row) (*User, error) {
 	u := &User{}
-	err := row.Scan(&u.ID, &u.Phone, &u.PickupPwd, &u.CreatedAt)
+	err := row.Scan(&u.ID, &u.Phone, &u.PickupPwd, &u.LoginPwd, &u.Avatar, &u.TokenVer, &u.CreatedAt)
 	if err == sql.ErrNoRows {
 		return nil, ErrNotFound
 	}
@@ -126,7 +131,7 @@ func scanUser(row *sql.Row) (*User, error) {
 }
 
 func (s *MySQLStore) GetUserByPhone(ctx context.Context, phone string) (*User, error) {
-	return scanUser(s.db.QueryRowContext(ctx, "SELECT id,phone,pickup_pwd,created_at FROM users WHERE phone=?", phone))
+	return scanUser(s.db.QueryRowContext(ctx, "SELECT id,phone,pickup_pwd,login_pwd,avatar,token_ver,created_at FROM users WHERE phone=?", phone))
 }
 
 func (s *MySQLStore) SetPickupPwd(ctx context.Context, userID int64, hash string) error {
@@ -134,8 +139,18 @@ func (s *MySQLStore) SetPickupPwd(ctx context.Context, userID int64, hash string
 	return err
 }
 
+func (s *MySQLStore) SetAvatar(ctx context.Context, userID int64, avatar string) error {
+	_, err := s.db.ExecContext(ctx, "UPDATE users SET avatar=? WHERE id=?", avatar, userID)
+	return err
+}
+
+func (s *MySQLStore) SetLoginPwd(ctx context.Context, userID int64, hash string) error {
+	_, err := s.db.ExecContext(ctx, "UPDATE users SET login_pwd=? WHERE id=?", hash, userID)
+	return err
+}
+
 func (s *MySQLStore) GetUserByID(ctx context.Context, id int64) (*User, error) {
-	return scanUser(s.db.QueryRowContext(ctx, "SELECT id,phone,pickup_pwd,created_at FROM users WHERE id=?", id))
+	return scanUser(s.db.QueryRowContext(ctx, "SELECT id,phone,pickup_pwd,login_pwd,avatar,token_ver,created_at FROM users WHERE id=?", id))
 }
 
 // CreateLocker 新建柜格
@@ -170,13 +185,13 @@ func (s *MySQLStore) SeedKB(category, keywords, answer string) {
 
 // ---------- 员工 ----------
 
-const staffCols = "id,emp_no,account,name,phone,role,password_hash,status,IFNULL(scope_outlet_id,0),created_at"
+const staffCols = "id,emp_no,account,name,phone,role,password_hash,status,IFNULL(scope_outlet_id,0),token_ver,created_at"
 
 func scanStaff(rows *sql.Rows) ([]*Staff, error) {
 	out := []*Staff{}
 	for rows.Next() {
 		st := &Staff{}
-		if err := rows.Scan(&st.ID, &st.EmpNo, &st.Account, &st.Name, &st.Phone, &st.Role, &st.PasswordHash, &st.Status, &st.ScopeOutletID, &st.CreatedAt); err != nil {
+		if err := rows.Scan(&st.ID, &st.EmpNo, &st.Account, &st.Name, &st.Phone, &st.Role, &st.PasswordHash, &st.Status, &st.ScopeOutletID, &st.TokenVer, &st.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, st)
@@ -286,6 +301,15 @@ func (s *MySQLStore) DeleteSession(ctx context.Context, token string) error {
 
 func (s *MySQLStore) DeleteSessionsFor(ctx context.Context, kind string, refID int64) error {
 	_, err := s.db.ExecContext(ctx, "DELETE FROM sessions WHERE kind=? AND ref_id=?", kind, refID)
+	return err
+}
+
+func (s *MySQLStore) IncrTokenVer(ctx context.Context, kind string, refID int64) error {
+	table := "users"
+	if kind == "staff" {
+		table = "staff"
+	}
+	_, err := s.db.ExecContext(ctx, "UPDATE "+table+" SET token_ver=token_ver+1 WHERE id=?", refID)
 	return err
 }
 
@@ -738,6 +762,41 @@ func (s *MySQLStore) CreateCouponInstance(ctx context.Context, ci *CouponInstanc
 	return nil
 }
 
+// ClaimCoupon 原子领券：事务内先扣库存（WHERE used_count<total_count），再插入实例。
+// 任一条件不满足（库存抢完/重复领取/停用）均回滚并返回 ErrConflict。
+func (s *MySQLStore) ClaimCoupon(ctx context.Context, defID, userID int64) (*CouponInstance, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	// 1) 条件扣库存：并发安全，库存为 0 时 RowsAffected=0
+	res, err := tx.ExecContext(ctx,
+		"UPDATE coupon_defs SET used_count=used_count+1 WHERE id=? AND enabled=1 AND used_count<total_count AND CURDATE() BETWEEN valid_from AND valid_to", defID)
+	if err != nil {
+		return nil, err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return nil, ErrConflict // 抢完/停用/不在有效期
+	}
+
+	// 2) 插入实例（唯一索引防重复领）
+	ins, err := tx.ExecContext(ctx, "INSERT INTO coupon_instances(def_id,user_id,status) VALUES(?,?,'usable')", defID, userID)
+	if err != nil {
+		if isDup(err) {
+			return nil, ErrConflict // 每人限一张
+		}
+		return nil, err
+	}
+	id, _ := ins.LastInsertId()
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return &CouponInstance{ID: id, DefID: defID, UserID: userID, Status: "usable"}, nil
+}
+
 const couponInstCols = "ci.id,ci.def_id,ci.user_id,ci.status,IFNULL(ci.used_order_id,0),ci.created_at,d.id,d.name,d.ctype,d.value,d.scope,IFNULL(d.outlet_id,0),d.valid_from,d.valid_to,d.enabled,d.total_count,d.used_count,d.note,d.created_at"
 
 func scanCouponInstances(rows *sql.Rows) ([]*CouponInstance, error) {
@@ -959,6 +1018,50 @@ func (s *MySQLStore) ListKB(ctx context.Context) ([]map[string]string, error) {
 	return out, rows.Err()
 }
 
+// ---------- RAG 向量知识库 ----------
+
+func scanRAG(rows *sql.Rows) ([]*RAGDoc, error) {
+	out := []*RAGDoc{}
+	for rows.Next() {
+		d := &RAGDoc{}
+		if err := rows.Scan(&d.ID, &d.Question, &d.Answer, &d.Keywords, &d.Embedding, &d.Enabled, &d.CreatedAt, &d.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
+func (s *MySQLStore) ListRAG(ctx context.Context) ([]*RAGDoc, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT id,question,answer,keywords,embedding,enabled,created_at,updated_at FROM rag_docs WHERE enabled=1 ORDER BY id")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanRAG(rows)
+}
+
+func (s *MySQLStore) CreateRAG(ctx context.Context, d *RAGDoc) error {
+	res, err := s.db.ExecContext(ctx, "INSERT INTO rag_docs(question,answer,keywords,embedding,enabled) VALUES(?,?,?,?,1)",
+		d.Question, d.Answer, d.Keywords, d.Embedding)
+	if err != nil {
+		return err
+	}
+	d.ID, _ = res.LastInsertId()
+	return nil
+}
+
+func (s *MySQLStore) UpdateRAG(ctx context.Context, d *RAGDoc) error {
+	_, err := s.db.ExecContext(ctx, "UPDATE rag_docs SET question=?,answer=?,keywords=?,embedding=?,enabled=? WHERE id=?",
+		d.Question, d.Answer, d.Keywords, d.Embedding, d.Enabled, d.ID)
+	return err
+}
+
+func (s *MySQLStore) DeleteRAG(ctx context.Context, id int64) error {
+	_, err := s.db.ExecContext(ctx, "DELETE FROM rag_docs WHERE id=?", id)
+	return err
+}
+
 // ---------- 客服会话 ----------
 
 func (s *MySQLStore) AppendMessage(ctx context.Context, m *ChatMessage) error {
@@ -1082,7 +1185,7 @@ func (s *MySQLStore) ListRevenue(ctx context.Context, outletID int64, from, to t
 }
 
 func (s *MySQLStore) SumRevenue(ctx context.Context, outletID int64, from, to time.Time) (income, refund, extra int, err error) {
-	q := "SELECT kind, IFNULL(SUM(amount_fen),0) FROM revenue_records WHERE created_at>=? AND created_at<=?"
+	q := "SELECT kind, IFNULL(SUM(amount_fen),0) FROM revenue_records WHERE created_at>=? AND created_at<=?" //查某一时间的收入、退款、补交三个合计
 	var args []any = []any{from, to}
 	if outletID > 0 {
 		q += " AND outlet_id=?"

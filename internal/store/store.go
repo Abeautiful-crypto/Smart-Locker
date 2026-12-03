@@ -16,10 +16,17 @@ var ErrConflict = errors.New("conflict")
 // ErrNoFreeLocker 表示无可用柜格
 var ErrNoFreeLocker = errors.New("no free locker")
 
+// DefaultLoginPwdHash 演示环境统一初始登录密码 "123456" 的 SHA-256 值。
+// 新注册用户默认写入；历史用户由迁移 007 统一刷入。
+const DefaultLoginPwdHash = "8d969eef6ecad3c29a3a629280e686cf0c3f5d5a86aff3ca12020c923adc6c92"
+
 type User struct {
 	ID        int64
 	Phone     string
 	PickupPwd string
+	LoginPwd  string // 登录密码哈希（空表示仅注册未设置）
+	Avatar    string // 头像（emoji 或短标识）
+	TokenVer  int    // JWT 令牌版本，退出/失效时+1
 	CreatedAt time.Time
 }
 
@@ -33,6 +40,7 @@ type Staff struct {
 	PasswordHash  string
 	Status        string // active / disabled
 	ScopeOutletID int64  // 0 表示不限
+	TokenVer      int    // JWT 令牌版本
 	CreatedAt     time.Time
 }
 
@@ -167,6 +175,18 @@ type ChatMessage struct {
 	CreatedAt time.Time
 }
 
+// RAGDoc 向量知识库条目
+type RAGDoc struct {
+	ID        int64
+	Question  string
+	Answer    string
+	Keywords  string
+	Embedding string // 256 维向量 JSON
+	Enabled   bool
+	CreatedAt time.Time
+	UpdatedAt time.Time
+}
+
 type ChatSession struct {
 	UserID    int64
 	State     string // bot / waiting / agent
@@ -222,6 +242,8 @@ type Store interface {
 	GetUserByPhone(ctx context.Context, phone string) (*User, error)
 	GetUserByID(ctx context.Context, id int64) (*User, error)
 	SetPickupPwd(ctx context.Context, userID int64, hash string) error
+	SetAvatar(ctx context.Context, userID int64, avatar string) error
+	SetLoginPwd(ctx context.Context, userID int64, hash string) error
 
 	// 员工与会话
 	CreateStaff(ctx context.Context, s *Staff) error
@@ -236,6 +258,7 @@ type Store interface {
 	GetSession(ctx context.Context, token string) (*SessionRow, error)
 	DeleteSession(ctx context.Context, token string) error
 	DeleteSessionsFor(ctx context.Context, kind string, refID int64) error
+	IncrTokenVer(ctx context.Context, kind string, refID int64) error // JWT 主动失效（用户退出/员工改角色禁用）
 
 	// 网点/柜组/柜格
 	CreateOutlet(ctx context.Context, o *Outlet) error
@@ -272,6 +295,7 @@ type Store interface {
 	ListCouponDefs(ctx context.Context) ([]*CouponDef, error)
 	SetCouponEnabled(ctx context.Context, id int64, enabled bool) error
 	CreateCouponInstance(ctx context.Context, ci *CouponInstance) error
+	ClaimCoupon(ctx context.Context, defID, userID int64) (*CouponInstance, error) // 领券：原子扣库存+每人限一张
 	GetCouponInstance(ctx context.Context, id int64) (*CouponInstance, error)
 	ListUserCoupons(ctx context.Context, userID int64) ([]*CouponInstance, error)
 	UseCouponInstance(ctx context.Context, id, orderID int64) error
@@ -290,6 +314,11 @@ type Store interface {
 
 	// 知识库
 	ListKB(ctx context.Context) ([]map[string]string, error)
+	// RAG 向量知识库
+	ListRAG(ctx context.Context) ([]*RAGDoc, error)
+	CreateRAG(ctx context.Context, d *RAGDoc) error
+	UpdateRAG(ctx context.Context, d *RAGDoc) error
+	DeleteRAG(ctx context.Context, id int64) error
 
 	// 客服会话
 	AppendMessage(ctx context.Context, m *ChatMessage) error

@@ -26,22 +26,25 @@ const SHOT = "c:/Users/91526/Desktop/智能寄存柜/Smart-Locker/shots";
 
   // 2. 登录
   await page.goto(BASE + "/#u-login", { waitUntil: "load" });
+  await page.click('.login-tab[data-m="code"]'); await page.waitForTimeout(150);
   await page.fill("#phone", "13911112222");
   await page.fill("#code", "1234");
   await page.check("#agreeChk");
   await page.click("#doLogin");
-  await page.waitForTimeout(700);
+  await page.waitForTimeout(1000);
+  // 首次验证码登录会弹"设置登录密码"，演示脚本选择跳过
+  if (await page.locator("#skipPwd").count()) { await page.click("#skipPwd"); await page.waitForTimeout(200); }
   console.log("登录后hash:", await page.evaluate(() => location.hash));
 
   // 3. 选择网点→规格
   await page.goto(BASE + "/#u-outlets", { waitUntil: "load" });
   await page.waitForTimeout(500);
   await shot("02-outlets");
-  await page.click('[data-action="outlet"]');
+  await page.locator('[data-action="outlet"]').nth(1).click(); // 选第2个网点，避免热门网点小格满
   await page.waitForTimeout(500);
   await page.goto(BASE + "/#u-spec", { waitUntil: "load" });
   await page.waitForTimeout(500);
-  await page.click('[data-size="S"]');
+  await page.click('[data-size="M"]');
   await page.waitForTimeout(300);
   await page.click("#toPay");
   await page.waitForTimeout(600);
@@ -56,12 +59,20 @@ const SHOT = "c:/Users/91526/Desktop/智能寄存柜/Smart-Locker/shots";
   const code = await page.textContent("[style*='letter-spacing']").catch(() => null);
   console.log("取件码页:", code, "hash:", await page.evaluate(() => location.hash));
 
-  // 5. 订单页取件→结算
+  // 5. 订单页查看取件码 → 柜机端凭码取件+结算（用户端不再取件）
   await page.goto(BASE + "/#u-orders", { waitUntil: "load" });
   await page.waitForTimeout(600);
   await shot("05-orders");
-  await page.click(".op-done");
-  await page.waitForTimeout(800);
+  const pickupCode = await page.locator(".pickup-code-box b").first().innerText().catch(() => "");
+  console.log("订单取件码:", pickupCode);
+  const kioskResult = await page.evaluate(async (code) => {
+    const r = await fetch("/api/kiosk/pickup", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ code }) });
+    if (!r.ok) return { ok: false, err: (await r.json()).error };
+    const pk = await r.json();
+    const s = await fetch("/api/kiosk/orders/" + pk.orderId + "/pickup-done", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+    return { ok: true, settle: await s.json() };
+  }, pickupCode);
+  console.log("柜机取件结算:", JSON.stringify(kioskResult));
   await shot("06-settled");
   console.log("结算后订单页hash:", await page.evaluate(() => location.hash));
 

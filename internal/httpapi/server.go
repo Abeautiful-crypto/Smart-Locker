@@ -2,14 +2,15 @@
 package httpapi
 
 import (
-	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/url"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -25,7 +26,6 @@ type Server struct {
 	dutyOverride *bool // 客服工作台"模拟下班"开关；nil 表示按工作时间自动判定
 }
 
-// New 创建服务器
 func New(st store.Store) *Server { return &Server{st: st} }
 
 // StaffClaims 员工会话信息
@@ -79,6 +79,17 @@ func writeErr(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
 }
 
+// decodePercentText 解码形如 %E5%AF%84... 的历史脏数据；无 %XX 则原样返回。
+func decodePercentText(s string) string {
+	if !strings.Contains(s, "%") {
+		return s
+	}
+	if decoded, err := url.QueryUnescape(s); err == nil {
+		return decoded
+	}
+	return s
+}
+
 func readJSON(r *http.Request, v any) error {
 	defer r.Body.Close()
 	dec := json.NewDecoder(r.Body)
@@ -114,41 +125,46 @@ var errUnauthorized = errors.New("未登录或登录已失效")
 // cryptoRand 随机源
 var cryptoRand = rand.Reader
 
-// authUser 用户端鉴权
+// authUser 用户端鉴权（JWT）
 func (s *Server) authUser(r *http.Request) (*UserClaims, error) {
 	tk := tokenFrom(r)
-	if tk == "" {
+	claims, err := parseJWT(tk)
+	if err != nil || claims.Kind != "user" {
 		return nil, errUnauthorized
 	}
-	sess, err := s.st.GetSession(r.Context(), tk)
-	if err != nil || sess.Kind != "user" {
-		return nil, errUnauthorized
-	}
-	u, err := s.st.GetUserByID(r.Context(), sess.RefID)
-	if err != nil {
+	u, err := s.st.GetUserByID(r.Context(), refIDOf(claims))
+	if err != nil || u.TokenVer != claims.Ver {
 		return nil, errUnauthorized
 	}
 	return &UserClaims{Token: tk, refID: u.ID, phone: u.Phone}, nil
 }
 
-// authStaff 员工端鉴权：校验会话、员工启用状态
+// authStaff 员工端鉴权（JWT）：校验签名/版本、员工启用状态
 func (s *Server) authStaff(r *http.Request) (*StaffClaims, error) {
 	tk := tokenFrom(r)
-	if tk == "" {
+	claims, err := parseJWT(tk)
+	if err != nil || claims.Kind != "staff" {
 		return nil, errUnauthorized
 	}
-	sess, err := s.st.GetSession(r.Context(), tk)
-	if err != nil || sess.Kind != "staff" {
-		return nil, errUnauthorized
-	}
-	st, err := s.st.GetStaff(r.Context(), sess.RefID)
-	if err != nil {
+	st, err := s.st.GetStaff(r.Context(), refIDOf(claims))
+	if err != nil || st.TokenVer != claims.Ver {
 		return nil, errUnauthorized
 	}
 	if st.Status != "active" {
 		return nil, errors.New("账号已被禁用")
 	}
 	return &StaffClaims{Staff: st, Token: tk}, nil
+}
+
+func refIDOf(c *lockerClaims) int64 {
+	var id int64
+	for _, ch := range c.Subject {
+		if ch < '0' || ch > '9' {
+			return 0
+		}
+		id = id*10 + int64(ch-'0')
+	}
+	return id
 }
 
 // requireRole 页面级权限拦截：role 在 allowed 中才放行
@@ -191,7 +207,11 @@ func (s *Server) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/user/login", s.handleUserLogin)
 	mux.HandleFunc("GET /api/user/me", s.handleUserMe)
 	mux.HandleFunc("POST /api/user/pickup-pwd", s.handleSetPickupPwd)
+	mux.HandleFunc("POST /api/user/avatar", s.handleSetAvatar)
+	mux.HandleFunc("POST /api/user/login-pwd", s.handleSetLoginPwd)
 	mux.HandleFunc("GET /api/user/coupons", s.handleUserCoupons)
+	mux.HandleFunc("GET /api/user/coupons/available", s.handleAvailableCoupons)
+	mux.HandleFunc("POST /api/user/coupons/{id}/claim", s.handleClaimCoupon)
 	mux.HandleFunc("POST /api/user/logout", s.handleUserLogout)
 
 	// 网点（公开）
@@ -208,10 +228,15 @@ func (s *Server) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/orders/{id}", s.handleOrderDetail)
 	mux.HandleFunc("POST /api/orders/{id}/report", s.handleReportProblem)
 	mux.HandleFunc("POST /api/orders/{id}/pickup", s.handlePickup)
+	// 柜机触屏端：公共设备免登录取件/结算（仅凭取件码）
+	mux.HandleFunc("POST /api/kiosk/pickup", s.handleKioskPickup)
+	mux.HandleFunc("POST /api/kiosk/orders/{id}/pickup-done", s.handleKioskPickupDone)
 	mux.HandleFunc("POST /api/orders/{id}/pickup-done", s.handlePickupDone)
 	mux.HandleFunc("POST /api/orders/{id}/pay-extra", s.handlePayExtra)
 
 	// 在线客服
+	mux.HandleFunc("GET /api/ws/chat", s.handleUserWS)
+	mux.HandleFunc("GET /api/admin/ws/chat", s.handleAdminWS)
 	mux.HandleFunc("GET /api/chat/state", s.handleChatState)
 	mux.HandleFunc("POST /api/chat/send", s.handleChatSend)
 	mux.HandleFunc("POST /api/chat/transfer", s.handleChatTransfer)
@@ -247,27 +272,29 @@ func (s *Server) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/admin/cs/sessions", s.handleAdminCSSessions)
 	mux.HandleFunc("GET /api/admin/cs/messages", s.handleAdminCSMessages)
 	mux.HandleFunc("POST /api/admin/cs/reply", s.handleAdminCSReply)
+	mux.HandleFunc("GET /api/admin/rag", s.handleAdminRAGList)
+	mux.HandleFunc("POST /api/admin/rag", s.handleAdminRAGCreate)
+	mux.HandleFunc("PUT /api/admin/rag/{id}", s.handleAdminRAGUpdate)
+	mux.HandleFunc("DELETE /api/admin/rag/{id}", s.handleAdminRAGDelete)
 	mux.HandleFunc("GET /api/admin/tickets", s.handleAdminTickets)
 	mux.HandleFunc("POST /api/admin/tickets/{id}/resolve", s.handleAdminResolveTicket)
 }
 
-// grantUser 创建用户会话
-func (s *Server) grantUser(ctx context.Context, userID int64) (string, error) {
-	tk := newToken()
-	return tk, s.st.PutSession(ctx, &store.SessionRow{Token: tk, Kind: "user", RefID: userID, ExpiresAt: time.Now().Add(24 * time.Hour)})
+// grantUser 签发用户 JWT（24h）
+func (s *Server) grantUser(u *store.User) (string, error) {
+	return signJWT("user", u.ID, u.TokenVer, 24*time.Hour)
 }
 
-// grantStaff 创建员工会话
-func (s *Server) grantStaff(ctx context.Context, staffID int64) (string, error) {
-	tk := newToken()
-	return tk, s.st.PutSession(ctx, &store.SessionRow{Token: tk, Kind: "staff", RefID: staffID, ExpiresAt: time.Now().Add(8 * time.Hour)})
+// grantStaff 签发员工 JWT（8h）
+func (s *Server) grantStaff(st *store.Staff) (string, error) {
+	return signJWT("staff", st.ID, st.TokenVer, 8*time.Hour)
 }
 
 // 角色可见菜单（权限矩阵）
 var roleMenus = map[string][]string{
-	"super":      {"dashboard", "outlets", "monitor", "rules", "coupons", "orders", "revenue", "alerts", "staff", "cs"},
+	"super":      {"dashboard", "outlets", "monitor", "rules", "coupons", "orders", "revenue", "alerts", "staff", "cs", "rag"},
 	"site_admin": {"dashboard", "monitor", "orders", "revenue", "alerts"},
-	"service":    {"cs"},
+	"service":    {"cs", "rag"},
 }
 
 func menusOf(role string) []string {
